@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -39,6 +40,7 @@ pub struct Panel {
     startup: bool,
     release: Option<Release>,
     updating: bool,
+    progress: Arc<AtomicU64>,
     last_check: Option<Instant>,
     save_task: Option<Task<()>>,
     appearance: Option<Subscription>,
@@ -121,6 +123,7 @@ impl Panel {
             startup: false,
             release: None,
             updating: false,
+            progress: Arc::default(),
             last_check: None,
             save_task: None,
             appearance: None,
@@ -390,11 +393,26 @@ impl Panel {
             return;
         };
         self.updating = true;
+        self.progress.store(0, Ordering::Relaxed);
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let Ok(true) = this.update(cx, |panel, cx| {
+                    cx.notify();
+                    panel.updating
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+        let progress = self.progress.clone();
+        let size = release.size;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { update::install(&asset) })
+                .spawn(async move { update::install(&asset, size, &progress) })
                 .await;
             let _ = this.update(cx, |panel, cx| match result {
                 Ok(()) => {
@@ -684,7 +702,11 @@ impl Panel {
                 .child(
                     chip(
                         "update",
-                        if self.updating { "…".to_string() } else { format!("Update {}", r.tag.trim_start_matches('v')) },
+                        match (self.updating, r.size) {
+                            (false, _) => format!("Update {}", r.tag.trim_start_matches('v')),
+                            (true, Some(size)) => format!("{}%", self.progress.load(Ordering::Relaxed) * 100 / size.max(1)),
+                            (true, None) => "…".to_string(),
+                        },
                         true,
                         t,
                     )
