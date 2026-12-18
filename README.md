@@ -11,7 +11,3 @@ cargo build --release
 ```
 
 Linux needs the `i2c-dev` module and read/write access to `/dev/i2c-*`.
-
-## License
-
-MIT
