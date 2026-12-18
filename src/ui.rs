@@ -1,18 +1,27 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, Bounds, Context, ElementId, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, SharedString, Stateful, Subscription, Window, canvas,
-    div, prelude::*, px, relative,
+    AnyElement, App, Bounds, Context, ElementId, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, SharedString, Stateful, Subscription, Task, Window, canvas, div,
+    prelude::*, px, relative,
 };
 
+use crate::autostart;
 use crate::config::{self, Config, Profile};
 use crate::ddc::{self, Command, Event, FACTORY_RESET, Feature, INPUT, Kind, MODE, Monitor};
 use crate::theme::{RADIUS, Theme, ThemeMode};
+use crate::update::{self, Release};
+
+const TICK: Duration = Duration::from_secs(5);
+const WAKE_GAP: Duration = Duration::from_secs(30);
+const WAKE_SETTLE: Duration = Duration::from_secs(10);
+const PLUG_SETTLE: Duration = Duration::from_secs(3);
+const SAVE_DELAY: Duration = Duration::from_secs(2);
 
 pub struct Panel {
     tx: Sender<Command>,
@@ -24,11 +33,29 @@ pub struct Panel {
     tracks: Rc<RefCell<HashMap<u8, Bounds<Pixels>>>>,
     confirm_reset: bool,
     hovered_profile: Option<usize>,
-    _appearance: Subscription,
+    restore_pending: bool,
+    reapply_at: Option<Instant>,
+    displays: Vec<String>,
+    startup: bool,
+    release: Option<Release>,
+    updating: bool,
+    last_check: Option<Instant>,
+    save_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn display_signature(cx: &App) -> Vec<String> {
+    let mut sig: Vec<String> = cx
+        .displays()
+        .iter()
+        .map(|d| format!("{:?} {:?}", d.id(), d.bounds()))
+        .collect();
+    sig.sort();
+    sig
 }
 
 impl Panel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, show: Option<Receiver<()>>, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = ddc::spawn();
         let rx = Arc::new(Mutex::new(rx));
         cx.spawn(async move |this, cx| {
@@ -45,6 +72,56 @@ impl Panel {
             }
         })
         .detach();
+
+        if let Some(show) = show {
+            let show = Arc::new(Mutex::new(show));
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    let show = show.clone();
+                    let got = cx
+                        .background_executor()
+                        .spawn(async move { show.lock().ok()?.recv().ok() })
+                        .await;
+                    if got.is_none() {
+                        break;
+                    }
+                    if this.update_in(cx, |_, window, _| window.activate_window()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        cx.spawn(async move |this, cx| {
+            let mut wall = SystemTime::now();
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let now = SystemTime::now();
+                let slept = now.duration_since(wall).is_ok_and(|gap| gap > WAKE_GAP);
+                wall = now;
+                if this.update(cx, |panel, cx| panel.tick(slept, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let enabled = cx
+                .background_executor()
+                .spawn(async {
+                    autostart::check();
+                    autostart::is_enabled()
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.startup = enabled;
+                cx.notify();
+            });
+        })
+        .detach();
+
         let _ = tx.send(Command::Refresh);
 
         Panel {
@@ -57,7 +134,22 @@ impl Panel {
             tracks: Rc::default(),
             confirm_reset: false,
             hovered_profile: None,
-            _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            restore_pending: true,
+            reapply_at: None,
+            displays: display_signature(cx),
+            startup: false,
+            release: None,
+            updating: false,
+            last_check: None,
+            save_task: None,
+            _subscriptions: vec![
+                cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+                cx.on_app_quit(|this, _| {
+                    this.save_task = None;
+                    this.config.save();
+                    async {}
+                }),
+            ],
         }
     }
 
@@ -77,7 +169,10 @@ impl Panel {
                     self.config.profiles_for(m);
                 }
                 if fresh {
-                    self.config.save();
+                    self.save_later(cx);
+                }
+                if std::mem::take(&mut self.restore_pending) && self.config.restore {
+                    self.restore();
                 }
                 self.loading = false;
                 cx.notify();
@@ -85,8 +180,55 @@ impl Panel {
         }
     }
 
+    /// Puts back the last values set from the app, like G-Helper's SetAutoModes.
+    fn restore(&mut self) {
+        for m in &mut self.monitors {
+            let Some(saved) = self.config.saved.get(&m.key) else { continue };
+            let values = config::drift(saved, m);
+            if values.is_empty() {
+                continue;
+            }
+            for (code, value) in &values {
+                if let Some(f) = m.feature_mut(*code) {
+                    f.value = *value;
+                }
+            }
+            let _ = self.tx.send(Command::Apply { monitor: m.index, values });
+        }
+    }
+
+    fn tick(&mut self, slept: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if slept {
+            self.reapply_at = Some(now + WAKE_SETTLE);
+        }
+        let displays = display_signature(cx);
+        if displays != self.displays {
+            self.displays = displays;
+            self.reapply_at.get_or_insert(now + PLUG_SETTLE);
+        }
+        if self.reapply_at.is_some_and(|at| now >= at) && self.drag.is_none() {
+            self.reapply_at = None;
+            self.restore_pending = true;
+            self.refresh(cx);
+        }
+        if self.config.updates && self.last_check.is_none_or(|t| t.elapsed() >= update::INTERVAL) {
+            self.check_updates(cx);
+        }
+    }
+
     fn monitor(&self) -> Option<&Monitor> {
         self.monitors.get(self.selected)
+    }
+
+    fn save_later(&mut self, cx: &mut Context<Self>) {
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let _ = this.update(cx, |panel, _| {
+                panel.config.save();
+                panel.save_task = None;
+            });
+        }));
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -105,6 +247,8 @@ impl Panel {
         }
         f.value = value;
         let _ = self.tx.send(Command::Set { monitor: m.index, code, value });
+        self.config.remember(m);
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -129,6 +273,8 @@ impl Panel {
             }
         }
         let _ = self.tx.send(Command::Apply { monitor: m.index, values });
+        self.config.remember(m);
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -137,7 +283,7 @@ impl Panel {
         let list = self.config.profiles_for(&m);
         let name = config::next_name(list);
         list.push(Profile { name, values: config::snapshot(&m) });
-        self.config.save();
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -148,13 +294,13 @@ impl Panel {
             list.remove(index);
         }
         self.hovered_profile = None;
-        self.config.save();
+        self.save_later(cx);
         cx.notify();
     }
 
     fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.config.theme = mode;
-        self.config.save();
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -166,10 +312,99 @@ impl Panel {
         }
         self.confirm_reset = false;
         if let Some(m) = self.monitor() {
-            let _ = self.tx.send(Command::Set { monitor: m.index, code: FACTORY_RESET, value: 1 });
+            let (index, key) = (m.index, m.key.clone());
+            let _ = self.tx.send(Command::Set { monitor: index, code: FACTORY_RESET, value: 1 });
+            self.config.saved.remove(&key);
+            self.save_later(cx);
             self.loading = true;
         }
         cx.notify();
+    }
+
+    fn toggle_restore(&mut self, cx: &mut Context<Self>) {
+        self.config.restore = !self.config.restore;
+        self.save_later(cx);
+        cx.notify();
+    }
+
+    fn toggle_startup(&mut self, cx: &mut Context<Self>) {
+        let want = !self.startup;
+        self.startup = want;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let actual = cx
+                .background_executor()
+                .spawn(async move {
+                    autostart::set(want);
+                    autostart::is_enabled()
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.startup = actual;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_updates(&mut self, cx: &mut Context<Self>) {
+        self.config.updates = !self.config.updates;
+        if self.config.updates {
+            self.check_updates(cx);
+        } else {
+            self.release = None;
+        }
+        self.save_later(cx);
+        cx.notify();
+    }
+
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        self.last_check = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async { update::check() }).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.release = found.filter(|r| panel.config.skip_version.as_deref() != Some(r.tag.as_str()));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn skip_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = self.release.take() {
+            self.config.skip_version = Some(r.tag);
+            self.save_later(cx);
+        }
+        cx.notify();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.release.clone() else { return };
+        let Some(asset) = release.asset.clone() else {
+            cx.open_url(&release.page);
+            return;
+        };
+        self.updating = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { update::install(&asset) })
+                .await;
+            let _ = this.update(cx, |panel, cx| match result {
+                Ok(()) => {
+                    panel.save_task = None;
+                    panel.config.save();
+                    cx.quit();
+                }
+                Err(_) => {
+                    panel.updating = false;
+                    cx.open_url(&release.page);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -191,6 +426,39 @@ fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, 
         let hover = t.hover;
         base.bg(t.bg).text_color(t.text).hover(move |s| s.bg(hover))
     }
+}
+
+fn switch(id: impl Into<ElementId>, label: &'static str, on: bool, t: &Theme) -> Stateful<gpui::Div> {
+    let hover = t.hover;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(40.))
+        .px_3()
+        .rounded(RADIUS)
+        .cursor_pointer()
+        .text_sm()
+        .hover(move |s| s.bg(hover))
+        .child(label)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w(px(40.))
+                .h(px(24.))
+                .p(px(3.))
+                .rounded(RADIUS)
+                .bg(if on { t.accent } else { t.bg })
+                .when(on, |s| s.justify_end())
+                .child(
+                    div()
+                        .size(px(18.))
+                        .rounded(RADIUS)
+                        .bg(if on { t.on_accent } else { t.muted }),
+                ),
+        )
 }
 
 fn card(t: &Theme) -> gpui::Div {
@@ -388,22 +656,74 @@ impl Panel {
             .into_any_element()
     }
 
+    fn app_settings(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        card(t)
+            .p_2()
+            .gap_1()
+            .child(
+                switch("restore", "Restore", self.config.restore, t)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_restore(cx))),
+            )
+            .child(
+                switch("startup", "Startup", self.startup, t)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_startup(cx))),
+            )
+            .child(
+                switch("updates", "Updates", self.config.updates, t)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_updates(cx))),
+            )
+            .into_any_element()
+    }
+
     fn footer(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let version = match &self.release {
+            Some(r) => div()
+                .flex()
+                .gap_1()
+                .child(
+                    chip(
+                        "update",
+                        if self.updating { "…".to_string() } else { format!("Update {}", r.tag.trim_start_matches('v')) },
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.updating {
+                            this.install_update(cx);
+                        }
+                    })),
+                )
+                .when(!self.updating, |el| {
+                    el.child(
+                        chip("skip-update", "✕", false, t)
+                            .w(px(32.))
+                            .px_0()
+                            .bg(t.surface)
+                            .on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))),
+                    )
+                }),
+            None => div()
+                .text_sm()
+                .text_color(t.muted)
+                .child(format!("v{}", update::VERSION)),
+        };
         div()
             .flex()
+            .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 chip("refresh", "Refresh", false, t)
                     .bg(t.surface)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
-            .when(self.monitor().is_some(), |el| {
-                el.child(
-                    chip("reset", if self.confirm_reset { "Confirm" } else { "Reset" }, self.confirm_reset, t)
-                        .when(!self.confirm_reset, |c| c.bg(t.surface))
-                        .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-                )
-            })
+            .child(version)
+            .child(
+                chip("reset", if self.confirm_reset { "Confirm" } else { "Reset" }, self.confirm_reset, t)
+                    .when(!self.confirm_reset, |c| c.bg(t.surface))
+                    .when(self.monitor().is_none(), |c| c.invisible())
+                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+            )
             .into_any_element()
     }
 }
@@ -445,6 +765,7 @@ impl Render for Panel {
                     .into_any_element(),
             );
         }
+        body.push(self.app_settings(&t, cx));
         body.push(self.footer(&t, cx));
 
         div()
