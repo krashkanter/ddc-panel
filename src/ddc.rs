@@ -20,6 +20,7 @@ pub const FACTORY_RESET: u8 = 0x04;
 pub const LOW_BLUE: u8 = 0x19;
 pub const AMA: u8 = 0xF0;
 pub const RGB_RANGE: u8 = 0xEE;
+pub const AUTO_INPUT: u8 = 0xF6;
 
 const RANGES: [u8; 7] = [BRIGHTNESS, CONTRAST, SHARPNESS, VOLUME, RED, GREEN, BLUE];
 const CHOICES: [u8; 2] = [INPUT, MODE];
@@ -181,7 +182,7 @@ fn probe(index: usize, display: &mut Display) -> Option<Monitor> {
                     }
                 }
             }
-            for code in [AMA, RGB_RANGE] {
+            for code in [AMA, RGB_RANGE, AUTO_INPUT] {
                 let Some(desc) = caps.vcp_features.get(&code) else { continue };
                 let options: Vec<u8> = desc.values().copied().collect();
                 if options.len() < 2 {
@@ -246,6 +247,7 @@ pub fn feature_name(code: u8) -> &'static str {
         LOW_BLUE => "Blue light",
         AMA => "AMA",
         RGB_RANGE => "RGB range",
+        AUTO_INPUT => "Auto input",
         _ => "",
     }
 }
