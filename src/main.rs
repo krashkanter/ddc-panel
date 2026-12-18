@@ -3,6 +3,7 @@
 mod autostart;
 mod config;
 mod ddc;
+mod icon;
 mod instance;
 mod theme;
 mod tray;
@@ -41,10 +42,10 @@ fn show(cx: &mut App) {
             return;
         }
     }
-    let bounds = Bounds::centered(None, size(px(440.), px(760.)), cx);
+    let bounds = Bounds::centered(None, size(px(400.), px(640.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(360.), px(420.))),
+        is_resizable: false,
         titlebar: Some(TitlebarOptions {
             title: Some("ddc-panel".into()),
             ..Default::default()
