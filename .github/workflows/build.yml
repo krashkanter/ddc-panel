@@ -16,8 +16,6 @@ jobs:
             bin: ddc-panel.exe
           - os: ubuntu-latest
             bin: ddc-panel
-          - os: macos-latest
-            bin: ddc-panel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
