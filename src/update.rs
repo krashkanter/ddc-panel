@@ -1,10 +1,12 @@
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 pub const REPO: &str = "krashkanter/ddc-panel";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+const USER_AGENT: &str = concat!("ddc-panel/", env!("CARGO_PKG_VERSION"));
+const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -13,15 +15,12 @@ pub struct Release {
     pub asset: Option<String>,
 }
 
-fn curl() -> Command {
-    let mut c = Command::new("curl");
-    c.stdin(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
-    c
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .user_agent(USER_AGENT)
+        .build()
+        .into()
 }
 
 pub fn asset_name() -> String {
@@ -46,18 +45,17 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     }
 }
 
+/// Same endpoint G-Helper's AutoUpdateControl polls, pointed at this repository.
 pub fn check() -> Option<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let out = curl()
-        .args(["-fsSL", "--max-time", "20"])
-        .args(["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: ddc-panel"])
-        .arg(url)
-        .output()
+    let v: serde_json::Value = agent(Duration::from_secs(20))
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_json()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let tag = v["tag_name"].as_str()?.to_owned();
     if !is_newer(&tag, VERSION) {
         return None;
@@ -86,17 +84,26 @@ pub fn install(url: &str) -> Result<(), String> {
     let new = sibling(&exe, "new").ok_or("path")?;
     let old = sibling(&exe, "old").ok_or("path")?;
 
-    let ok = curl()
-        .args(["-fsSL", "--max-time", "600", "-H", "User-Agent: ddc-panel", "-o"])
-        .arg(&new)
-        .arg(url)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let size = std::fs::metadata(&new).map(|m| m.len()).unwrap_or(0);
-    if !ok || size == 0 {
-        let _ = std::fs::remove_file(&new);
-        return Err("download failed".into());
+    let download = || -> Result<u64, String> {
+        let mut response = agent(Duration::from_secs(600))
+            .get(url)
+            .header("Accept", "application/octet-stream")
+            .call()
+            .map_err(|e| e.to_string())?;
+        let mut reader = response.body_mut().with_config().limit(MAX_DOWNLOAD).reader();
+        let mut file = std::fs::File::create(&new).map_err(|e| e.to_string())?;
+        std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())
+    };
+    match download() {
+        Ok(size) if size > 0 => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&new);
+            return Err("empty download".into());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
     }
 
     #[cfg(unix)]
