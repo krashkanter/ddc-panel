@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{
     AnyElement, Bounds, Context, ElementId, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollEvent, SharedString, Stateful, Subscription, Window, canvas,
+    MouseMoveEvent, Pixels, SharedString, Stateful, Subscription, Window, canvas,
     div, prelude::*, px, relative,
 };
 
@@ -117,12 +117,6 @@ impl Panel {
         }
         let frac = (f32::from(x - b.origin.x) / width).clamp(0., 1.);
         self.set(code, (frac * max as f32).round() as u16, cx);
-    }
-
-    fn step(&mut self, code: u8, delta: i32, cx: &mut Context<Self>) {
-        let Some(f) = self.monitor().and_then(|m| m.feature(code)) else { return };
-        let value = (f.value as i32 + delta).clamp(0, f.max as i32) as u16;
-        self.set(code, value, cx);
     }
 
     fn apply(&mut self, profile: Profile, cx: &mut Context<Self>) {
@@ -373,14 +367,7 @@ impl Panel {
                             this.drag = Some(code);
                             this.drag_to(code, e.position.x, cx);
                         }),
-                    )
-                    .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
-                        let d = e.delta.pixel_delta(px(16.));
-                        let dy = f32::from(d.y) - f32::from(d.x);
-                        if dy != 0. {
-                            this.step(code, if dy > 0. { 1 } else { -1 }, cx);
-                        }
-                    })),
+                    ),
             )
             .into_any_element()
     }
