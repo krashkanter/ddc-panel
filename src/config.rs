@@ -13,23 +13,54 @@ pub struct Profile {
     pub values: BTreeMap<u8, u16>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default = "yes")]
+    pub restore: bool,
+    #[serde(default = "yes")]
+    pub updates: bool,
+    #[serde(default)]
+    pub skip_version: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Vec<Profile>>,
+    #[serde(default)]
+    pub saved: BTreeMap<String, BTreeMap<u8, u16>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            theme: ThemeMode::default(),
+            restore: true,
+            updates: true,
+            skip_version: None,
+            profiles: BTreeMap::new(),
+            saved: BTreeMap::new(),
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("ddc-panel").join("config.json"))
 }
 
+fn read(path: &PathBuf) -> Option<Config> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
 impl Config {
     pub fn load() -> Self {
-        path()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let Some(p) = path() else { return Self::default() };
+        read(&p)
+            .or_else(|| read(&p.with_extension("json.bak")))
             .unwrap_or_default()
     }
 
@@ -38,8 +69,17 @@ impl Config {
         if let Some(dir) = p.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(p, s);
+        let Ok(json) = serde_json::to_string_pretty(self) else { return };
+        let tmp = p.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_err() {
+            return;
+        }
+        if read(&p).is_some() {
+            let _ = fs::copy(&p, p.with_extension("json.bak"));
+        }
+        if fs::rename(&tmp, &p).is_err() {
+            let _ = fs::remove_file(&p);
+            let _ = fs::rename(&tmp, &p);
         }
     }
 
@@ -47,6 +87,10 @@ impl Config {
         self.profiles
             .entry(monitor.key.clone())
             .or_insert_with(|| defaults(monitor))
+    }
+
+    pub fn remember(&mut self, monitor: &Monitor) {
+        self.saved.insert(monitor.key.clone(), snapshot(monitor));
     }
 }
 
@@ -56,6 +100,14 @@ pub fn snapshot(monitor: &Monitor) -> BTreeMap<u8, u16> {
         .iter()
         .filter(|f| f.kind == Kind::Range || f.code == MODE)
         .map(|f| (f.code, f.value))
+        .collect()
+}
+
+pub fn drift(saved: &BTreeMap<u8, u16>, monitor: &Monitor) -> BTreeMap<u8, u16> {
+    saved
+        .iter()
+        .filter(|(code, v)| monitor.feature(**code).is_some_and(|f| f.value != **v))
+        .map(|(c, v)| (*c, *v))
         .collect()
 }
 
