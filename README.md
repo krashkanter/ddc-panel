@@ -4,6 +4,8 @@ Monitor control panel over DDC/CI. Built with Rust and GPUI.
 
 Runs on Windows, Linux and macOS.
 
+Tested on a BenQ GW2291 only, for now.
+
 ## Build
 
 ```
