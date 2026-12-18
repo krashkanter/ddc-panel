@@ -16,6 +16,10 @@ pub const USAGE: u8 = 0xC0;
 pub const FIRMWARE: u8 = 0xC9;
 pub const MODE: u8 = 0xDC;
 pub const FACTORY_RESET: u8 = 0x04;
+// BenQ-specific codes, mapped on a GW2291 by changing the OSD and diffing reads.
+pub const LOW_BLUE: u8 = 0x19;
+pub const AMA: u8 = 0xF0;
+pub const RGB_RANGE: u8 = 0xEE;
 
 const RANGES: [u8; 7] = [BRIGHTNESS, CONTRAST, SHARPNESS, VOLUME, RED, GREEN, BLUE];
 const CHOICES: [u8; 2] = [INPUT, MODE];
@@ -40,6 +44,7 @@ pub struct Monitor {
     pub index: usize,
     pub key: String,
     pub name: String,
+    pub benq: bool,
     pub features: Vec<Feature>,
     pub usage_hours: Option<u32>,
     pub firmware: Option<String>,
@@ -166,6 +171,29 @@ fn probe(index: usize, display: &mut Display) -> Option<Monitor> {
         return None;
     }
 
+    let benq = is_benq(&display.info, caps.as_ref().and_then(|c| c.model.as_deref()));
+    if benq {
+        if let Some(caps) = caps.as_ref() {
+            if caps.vcp_features.contains_key(&LOW_BLUE) {
+                if let Ok(v) = display.handle.get_vcp_feature(LOW_BLUE) {
+                    if v.maximum() > 0 {
+                        features.push(Feature { code: LOW_BLUE, kind: Kind::Range, value: v.value(), max: v.maximum(), options: Vec::new() });
+                    }
+                }
+            }
+            for code in [AMA, RGB_RANGE] {
+                let Some(desc) = caps.vcp_features.get(&code) else { continue };
+                let options: Vec<u8> = desc.values().copied().collect();
+                if options.len() < 2 {
+                    continue;
+                }
+                if let Ok(v) = display.handle.get_vcp_feature(code) {
+                    features.push(Feature { code, kind: Kind::Choice, value: v.value() & 0xFF, max: v.maximum(), options });
+                }
+            }
+        }
+    }
+
     let usage_hours = display
         .handle
         .get_vcp_feature(USAGE)
@@ -190,7 +218,18 @@ fn probe(index: usize, display: &mut Display) -> Option<Monitor> {
         _ => name.clone(),
     };
 
-    Some(Monitor { index, key, name, features, usage_hours, firmware })
+    Some(Monitor { index, key, name, benq, features, usage_hours, firmware })
+}
+
+fn is_benq(info: &ddc_hi::DisplayInfo, caps_model: Option<&str>) -> bool {
+    if let Some(m) = &info.manufacturer_id {
+        return m.eq_ignore_ascii_case("BNQ");
+    }
+    // Windows gives no EDID vendor here, so fall back to BenQ's model series.
+    let model = info.model_name.as_deref().or(caps_model).unwrap_or_default();
+    let model = model.trim().to_ascii_uppercase();
+    const SERIES: [&str; 11] = ["GW", "GL", "GC", "EW", "EX", "EL", "PD", "SW", "BL", "XL", "ZOWIE"];
+    model.starts_with("BENQ") || SERIES.iter().any(|s| model.starts_with(s) && model[s.len()..].starts_with(|c: char| c.is_ascii_digit()))
 }
 
 pub fn feature_name(code: u8) -> &'static str {
@@ -204,12 +243,32 @@ pub fn feature_name(code: u8) -> &'static str {
         BLUE => "Blue",
         INPUT => "Input",
         MODE => "Mode",
+        LOW_BLUE => "Blue light",
+        AMA => "AMA",
+        RGB_RANGE => "RGB range",
         _ => "",
     }
 }
 
-pub fn option_name(code: u8, value: u8) -> String {
-    let known = match (code, value) {
+pub fn option_name(code: u8, value: u8, benq: bool) -> String {
+    let vendor = if benq {
+        match (code, value) {
+            (MODE, 0x00) => Some("Standard"),
+            (MODE, 0x01) => Some("Care"),
+            (MODE, 0x28) => Some("Game"),
+            (MODE, 0x32) => Some("Cinema"),
+            (AMA, 0x00) => Some("Off"),
+            (AMA, 0x01) => Some("High"),
+            (AMA, 0x02) => Some("Premium"),
+            (RGB_RANGE, 0x00) => Some("Full"),
+            (RGB_RANGE, 0x01) => Some("Limited"),
+            (RGB_RANGE, 0x02) => Some("Auto"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let known = vendor.or(match (code, value) {
         (INPUT, 0x01) => Some("VGA"),
         (INPUT, 0x02) => Some("VGA 2"),
         (INPUT, 0x03) => Some("DVI"),
@@ -232,6 +291,6 @@ pub fn option_name(code: u8, value: u8) -> String {
         (MODE, 0x06) => Some("Sports"),
         (MODE, 0x07) => Some("Pro"),
         _ => None,
-    };
+    });
     known.map(str::to_owned).unwrap_or_else(|| format!("{value:02X}"))
 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ddc::{BRIGHTNESS, CONTRAST, Kind, MODE, Monitor};
+use crate::ddc::{AMA, BRIGHTNESS, CONTRAST, Kind, MODE, Monitor, RGB_RANGE};
 use crate::theme::ThemeMode;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -98,7 +98,7 @@ pub fn snapshot(monitor: &Monitor) -> BTreeMap<u8, u16> {
     monitor
         .features
         .iter()
-        .filter(|f| f.kind == Kind::Range || f.code == MODE)
+        .filter(|f| f.kind == Kind::Range || f.code == MODE || f.code == AMA || f.code == RGB_RANGE)
         .map(|f| (f.code, f.value))
         .collect()
 }
