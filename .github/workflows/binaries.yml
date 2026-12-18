@@ -1,0 +1,64 @@
+name: binaries
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, asset: ddc-panel-windows-x86_64.exe }
+          - { os: windows-latest, target: i686-pc-windows-msvc, asset: ddc-panel-windows-x86.exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, asset: ddc-panel-windows-aarch64.exe }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, asset: ddc-panel-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, asset: ddc-panel-linux-aarch64 }
+          - { os: ubuntu-latest, target: i686-unknown-linux-gnu, asset: ddc-panel-linux-x86, cross: i386, gnu: i686-linux-gnu, lib: i386-linux-gnu }
+          - { os: ubuntu-latest, target: armv7-unknown-linux-gnueabihf, asset: ddc-panel-linux-arm, cross: armhf, gnu: arm-linux-gnueabihf, lib: arm-linux-gnueabihf }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Linux packages
+        if: runner.os == 'Linux' && !matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev libudev-dev libvulkan-dev
+      - name: Cross packages
+        if: matrix.cross
+        run: |
+          A=${{ matrix.cross }}
+          sudo dpkg --add-architecture $A
+          if [ "$A" = armhf ]; then
+            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64 i386/' /etc/apt/sources.list.d/ubuntu.sources
+            . /etc/os-release
+            printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main restricted universe multiverse\nArchitectures: armhf\n' \
+              "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/ports.sources
+          fi
+          sudo apt-get update
+          sudo apt-get install -y pkg-config gcc-${{ matrix.gnu }} \
+            libxkbcommon-dev:$A libxkbcommon-x11-dev:$A libwayland-dev:$A \
+            libfontconfig-dev:$A libfreetype-dev:$A libudev-dev:$A libvulkan-dev:$A
+          T=$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')
+          t=$(echo '${{ matrix.target }}' | tr '-' '_')
+          {
+            echo "CARGO_TARGET_${T}_LINKER=${{ matrix.gnu }}-gcc"
+            echo "CC_${t}=${{ matrix.gnu }}-gcc"
+            echo "PKG_CONFIG_ALLOW_CROSS=1"
+            echo "PKG_CONFIG_LIBDIR=/usr/lib/${{ matrix.lib }}/pkgconfig:/usr/share/pkgconfig"
+          } >> "$GITHUB_ENV"
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - shell: bash
+        run: cp "target/${{ matrix.target }}/release/ddc-panel${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
