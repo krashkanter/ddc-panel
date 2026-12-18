@@ -56,6 +56,15 @@ jobs:
             echo "PKG_CONFIG_ALLOW_CROSS=1"
             echo "PKG_CONFIG_LIBDIR=/usr/lib/${{ matrix.lib }}/pkgconfig:/usr/share/pkgconfig"
           } >> "$GITHUB_ENV"
+      - name: Patch gpui for 32-bit
+        if: matrix.cross
+        # gpui_platform_linux 0.3.0 passes a u64 X window id where 32-bit c_ulong is u32.
+        # X11 ids are 32-bit, so the cast is lossless.
+        run: |
+          cargo fetch --locked --target ${{ matrix.target }}
+          f=$(ls ${CARGO_HOME:-$HOME/.cargo}/registry/src/*/gpui_platform_linux-0.3.0/src/linux/x11/client.rs)
+          sed -i 's/WindowIdentifier::from_xid(x_window)/WindowIdentifier::from_xid(x_window as _)/' $f
+          grep -n 'from_xid(x_window as _)' $f
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - shell: bash
         run: cp "target/${{ matrix.target }}/release/ddc-panel${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.asset }}"
