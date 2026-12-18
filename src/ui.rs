@@ -115,7 +115,7 @@ impl Panel {
             tracks: Rc::default(),
             confirm_reset: false,
             hovered_profile: None,
-            restore_pending: true,
+            restore_pending: false,
             reapply_at: None,
             displays: display_signature(cx),
             startup: false,
@@ -138,6 +138,9 @@ impl Panel {
         self.hovered_profile = None;
         self.confirm_reset = false;
         self.appearance = Some(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
+        if !self.loading {
+            self.refresh(cx);
+        }
     }
 
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
@@ -160,6 +163,8 @@ impl Panel {
                 }
                 if std::mem::take(&mut self.restore_pending) && self.config.restore {
                     self.restore();
+                } else if self.adopt() {
+                    self.save_later(cx);
                 }
                 self.loading = false;
                 cx.notify();
@@ -167,7 +172,20 @@ impl Panel {
         }
     }
 
-    /// Puts back the last values set from the app, like G-Helper's SetAutoModes.
+    /// Takes the values just read from the monitors as the state to restore later.
+    fn adopt(&mut self) -> bool {
+        let mut changed = false;
+        for m in &self.monitors {
+            let live = config::snapshot(m);
+            if self.config.saved.get(&m.key) != Some(&live) {
+                self.config.saved.insert(m.key.clone(), live);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Puts back the last known values after sleep or a display change, like G-Helper's SetAutoModes.
     fn restore(&mut self) {
         for m in &mut self.monitors {
             let Some(saved) = self.config.saved.get(&m.key) else { continue };
@@ -395,16 +413,20 @@ impl Panel {
     }
 }
 
+const LABEL_W: f32 = 84.;
+const ROW_H: f32 = 28.;
+const CHIP_H: f32 = 26.;
+
 fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, t: &Theme) -> Stateful<gpui::Div> {
     let base = div()
         .id(id)
-        .h(px(32.))
-        .px_4()
+        .h(px(CHIP_H))
+        .px_3()
         .flex()
         .items_center()
         .justify_center()
         .rounded(RADIUS)
-        .text_sm()
+        .text_xs()
         .cursor_pointer()
         .child(label.into());
     if active {
@@ -415,51 +437,55 @@ fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, 
     }
 }
 
-fn switch(id: impl Into<ElementId>, label: &'static str, on: bool, t: &Theme) -> Stateful<gpui::Div> {
-    let hover = t.hover;
+/// A settings line: fixed-width name on the left, control on the right.
+fn row(label: impl Into<SharedString>, _t: &Theme) -> gpui::Div {
     div()
-        .id(id)
         .flex()
         .items_center()
-        .justify_between()
-        .h(px(40.))
-        .px_3()
+        .gap_3()
+        .min_h(px(ROW_H))
+        .child(div().w(px(LABEL_W)).flex_none().truncate().child(label.into()))
+}
+
+fn toggle(on: bool, t: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .w(px(32.))
+        .h(px(18.))
+        .p(px(2.))
         .rounded(RADIUS)
-        .cursor_pointer()
-        .text_sm()
-        .hover(move |s| s.bg(hover))
-        .child(label)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .w(px(40.))
-                .h(px(24.))
-                .p(px(3.))
-                .rounded(RADIUS)
-                .bg(if on { t.accent } else { t.bg })
-                .when(on, |s| s.justify_end())
-                .child(
-                    div()
-                        .size(px(18.))
-                        .rounded(RADIUS)
-                        .bg(if on { t.on_accent } else { t.muted }),
-                ),
-        )
+        .bg(if on { t.accent } else { t.bg })
+        .when(on, |s| s.justify_end())
+        .child(div().size(px(14.)).rounded(RADIUS).bg(if on { t.on_accent } else { t.muted }))
+}
+
+fn switch(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, t: &Theme) -> Stateful<gpui::Div> {
+    row(label, t).id(id).justify_between().cursor_pointer().child(toggle(on, t))
 }
 
 fn card(t: &Theme) -> gpui::Div {
-    div().w_full().p_4().flex().flex_col().gap_3().rounded(RADIUS).bg(t.surface)
+    div().w_full().p_3().flex().flex_col().gap_1().rounded(RADIUS).bg(t.surface)
 }
 
 impl Panel {
     fn header(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let name = self.monitor().map(|m| m.name.clone()).unwrap_or_default();
-        let themes = div().flex().gap_1().p_1().rounded(RADIUS).bg(t.surface).children(
+        let m = self.monitor();
+        let name = m.map(|m| m.name.clone()).unwrap_or_default();
+        let mut stats: Vec<String> = Vec::new();
+        if let Some(h) = m.and_then(|m| m.usage_hours) {
+            stats.push(format!("{h} h"));
+        }
+        if let Some(fw) = m.and_then(|m| m.firmware.clone()) {
+            stats.push(format!("v{fw}"));
+        }
+        let themes = div().flex().flex_none().gap_1().p(px(2.)).rounded(RADIUS).bg(t.surface).children(
             ThemeMode::ALL.into_iter().map(|mode| {
                 chip(("theme", mode as usize), mode.label(), self.config.theme == mode, t)
-                    .h(px(28.))
-                    .px_3()
+                    .h(px(22.))
+                    .px_2()
+                    .when(self.config.theme != mode, |c| c.bg(t.surface))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_theme(mode, cx)))
             }),
         );
@@ -467,8 +493,18 @@ impl Panel {
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).truncate().child(name))
+            .gap_2()
+            .px_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).truncate().child(name))
+                    .children(stats.into_iter().map(|s| div().flex_none().text_xs().text_color(t.muted).child(s))),
+            )
             .child(themes)
             .into_any_element()
     }
@@ -481,38 +517,16 @@ impl Panel {
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap_1()
                 .children(self.monitors.iter().enumerate().map(|(i, m)| {
-                    chip(("monitor", i), m.name.clone(), i == self.selected, t).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    chip(("monitor", i), m.name.clone(), i == self.selected, t)
+                        .when(i != self.selected, |c| c.bg(t.surface))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected = i;
                             this.confirm_reset = false;
                             cx.notify();
-                        },
-                    ))
+                        }))
                 }))
-                .into_any_element(),
-        )
-    }
-
-    fn stats(&self, m: &Monitor, t: &Theme) -> Option<AnyElement> {
-        let mut items: Vec<String> = Vec::new();
-        if let Some(h) = m.usage_hours {
-            items.push(format!("{h} h"));
-        }
-        if let Some(fw) = &m.firmware {
-            items.push(format!("v{fw}"));
-        }
-        if items.is_empty() {
-            return None;
-        }
-        Some(
-            div()
-                .flex()
-                .gap_4()
-                .text_sm()
-                .text_color(t.muted)
-                .children(items)
                 .into_any_element(),
         )
     }
@@ -525,7 +539,7 @@ impl Panel {
             let hovered = self.hovered_profile == Some(i);
             let name = p.name.clone();
             chip(("profile", i), name, active, t)
-                .gap_2()
+                .gap_1()
                 .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                     let next = if *over { Some(i) } else if this.hovered_profile == Some(i) { None } else { this.hovered_profile };
                     if next != this.hovered_profile {
@@ -535,10 +549,10 @@ impl Panel {
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| this.apply(p.clone(), cx)))
                 .when(hovered, |el| {
-                    el.pr_2().child(
+                    el.pr_1().child(
                         div()
                             .id(("remove", i))
-                            .size(px(20.))
+                            .size(px(18.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -558,11 +572,11 @@ impl Panel {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap_2()
+                    .gap_1()
                     .children(chips)
                     .child(
                         chip("add-profile", "+", false, t)
-                            .w(px(32.))
+                            .w(px(CHIP_H))
                             .px_0()
                             .on_click(cx.listener(|this, _, _, cx| this.add_profile(cx))),
                     ),
@@ -574,24 +588,13 @@ impl Panel {
         let code = f.code;
         let frac = if f.max == 0 { 0. } else { f.value as f32 / f.max as f32 };
         let tracks = self.tracks.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .text_sm()
-                    .child(ddc::feature_name(code))
-                    .child(div().text_color(t.muted).child(f.value.to_string())),
-            )
+        row(ddc::feature_name(code), t)
             .child(
                 div()
                     .id(("track", code as usize))
                     .relative()
-                    .w_full()
-                    .h(px(32.))
+                    .flex_1()
+                    .h(px(16.))
                     .rounded(RADIUS)
                     .bg(t.bg)
                     .cursor_pointer()
@@ -601,7 +604,7 @@ impl Panel {
                             .top_0()
                             .left_0()
                             .h_full()
-                            .min_w(px(32.))
+                            .min_w(px(16.))
                             .w(relative(frac))
                             .rounded(RADIUS)
                             .bg(t.accent),
@@ -624,29 +627,40 @@ impl Panel {
                         }),
                     ),
             )
+            .child(
+                div()
+                    .w(px(28.))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .text_xs()
+                    .text_color(t.muted)
+                    .child(f.value.to_string()),
+            )
             .into_any_element()
     }
 
     fn choice(&self, f: &Feature, benq: bool, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let code = f.code;
-        card(t)
-            .child(div().text_sm().child(ddc::feature_name(code)))
-            .child(div().flex().flex_wrap().gap_2().children(f.options.iter().map(|&opt| {
-                chip(
-                    ("choice", (code as usize) << 8 | opt as usize),
-                    ddc::option_name(code, opt, benq),
-                    f.value == opt as u16,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.set(code, opt as u16, cx)))
+        if code == ddc::AUTO_INPUT {
+            let on = f.value != 0;
+            return switch(("switch", code as usize), ddc::feature_name(code), on, t)
+                .on_click(cx.listener(move |this, _, _, cx| this.set(code, u16::from(!on), cx)))
+                .into_any_element();
+        }
+        row(ddc::feature_name(code), t)
+            .child(div().flex_1().flex().flex_wrap().gap_1().children(f.options.iter().map(|&opt| {
+                chip(("choice", (code as usize) << 8 | opt as usize), ddc::option_name(code, opt, benq), f.value == opt as u16, t)
+                    .flex_1()
+                    .min_w(px(52.))
+                    .px_1()
+                    .on_click(cx.listener(move |this, _, _, cx| this.set(code, opt as u16, cx)))
             })))
             .into_any_element()
     }
 
     fn app_settings(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         card(t)
-            .p_2()
-            .gap_1()
             .child(
                 switch("restore", "Restore", self.config.restore, t)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_restore(cx))),
@@ -683,14 +697,14 @@ impl Panel {
                 .when(!self.updating, |el| {
                     el.child(
                         chip("skip-update", "✕", false, t)
-                            .w(px(32.))
+                            .w(px(CHIP_H))
                             .px_0()
                             .bg(t.surface)
                             .on_click(cx.listener(|this, _, _, cx| this.skip_update(cx))),
                     )
                 }),
             None => div()
-                .text_sm()
+                .text_xs()
                 .text_color(t.muted)
                 .child(format!("v{}", update::VERSION)),
         };
@@ -723,7 +737,6 @@ impl Render for Panel {
         body.extend(self.tabs(&t, cx));
 
         if let Some(m) = self.monitor().cloned() {
-            body.extend(self.stats(&m, &t));
             body.push(self.profiles(&m, &t, cx));
             let ranges: Vec<AnyElement> = m
                 .features
@@ -732,12 +745,15 @@ impl Render for Panel {
                 .map(|f| self.slider(f, &t, cx))
                 .collect();
             if !ranges.is_empty() {
-                body.push(card(&t).gap_5().children(ranges).into_any_element());
+                body.push(card(&t).children(ranges).into_any_element());
             }
-            for code in [INPUT, MODE, ddc::AMA, ddc::RGB_RANGE] {
-                if let Some(f) = m.feature(code) {
-                    body.push(self.choice(f, m.benq, &t, cx));
-                }
+            let choices: Vec<AnyElement> = [INPUT, ddc::AUTO_INPUT, MODE, ddc::AMA, ddc::RGB_RANGE]
+                .into_iter()
+                .filter_map(|code| m.feature(code))
+                .map(|f| self.choice(f, m.benq, &t, cx))
+                .collect();
+            if !choices.is_empty() {
+                body.push(card(&t).children(choices).into_any_element());
             }
         } else {
             body.push(
@@ -760,6 +776,7 @@ impl Render for Panel {
             .size_full()
             .bg(t.bg)
             .text_color(t.text)
+            .text_size(px(13.))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 let Some(code) = this.drag else { return };
                 if e.pressed_button != Some(MouseButton::Left) {
@@ -774,10 +791,10 @@ impl Render for Panel {
                     .id("scroll")
                     .size_full()
                     .overflow_y_scroll()
-                    .p_4()
+                    .p_3()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_2()
                     .opacity(if self.loading && !self.monitors.is_empty() { 0.6 } else { 1. })
                     .children(body),
             )
