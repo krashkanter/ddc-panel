@@ -627,14 +627,14 @@ impl Panel {
             .into_any_element()
     }
 
-    fn choice(&self, f: &Feature, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn choice(&self, f: &Feature, benq: bool, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let code = f.code;
         card(t)
             .child(div().text_sm().child(ddc::feature_name(code)))
             .child(div().flex().flex_wrap().gap_2().children(f.options.iter().map(|&opt| {
                 chip(
-                    (if code == INPUT { "input" } else { "mode" }, opt as usize),
-                    ddc::option_name(code, opt),
+                    ("choice", (code as usize) << 8 | opt as usize),
+                    ddc::option_name(code, opt, benq),
                     f.value == opt as u16,
                     t,
                 )
@@ -734,9 +734,9 @@ impl Render for Panel {
             if !ranges.is_empty() {
                 body.push(card(&t).gap_5().children(ranges).into_any_element());
             }
-            for code in [INPUT, MODE] {
+            for code in [INPUT, MODE, ddc::AMA, ddc::RGB_RANGE] {
                 if let Some(f) = m.feature(code) {
-                    body.push(self.choice(f, &t, cx));
+                    body.push(self.choice(f, m.benq, &t, cx));
                 }
             }
         } else {
