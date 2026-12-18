@@ -15,10 +15,17 @@ jobs:
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, asset: ddc-panel-windows-aarch64.exe }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, asset: ddc-panel-linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, asset: ddc-panel-linux-aarch64 }
-          - { os: ubuntu-latest, target: i686-unknown-linux-gnu, asset: ddc-panel-linux-x86, cross: i386, gnu: i686-linux-gnu, lib: i386-linux-gnu }
-          - { os: ubuntu-latest, target: armv7-unknown-linux-gnueabihf, asset: ddc-panel-linux-arm, cross: armhf, gnu: arm-linux-gnueabihf, lib: arm-linux-gnueabihf }
+          - { os: ubuntu-latest, target: i686-unknown-linux-gnu, asset: ddc-panel-linux-x86, container: 'debian:trixie', cross: i386, gnu: i686-linux-gnu, lib: i386-linux-gnu }
+          - { os: ubuntu-latest, target: armv7-unknown-linux-gnueabihf, asset: ddc-panel-linux-arm, container: 'debian:trixie', cross: armhf, gnu: arm-linux-gnueabihf, lib: arm-linux-gnueabihf }
     runs-on: ${{ matrix.os }}
+    # 32-bit Linux builds cross-compile in Debian, whose single mirror keeps every architecture in step.
+    container: ${{ matrix.container }}
     steps:
+      - name: Container tools
+        if: matrix.container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates gcc libc6-dev pkg-config
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,15 +43,9 @@ jobs:
         if: matrix.cross
         run: |
           A=${{ matrix.cross }}
-          sudo dpkg --add-architecture $A
-          if [ "$A" = armhf ]; then
-            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64 i386/' /etc/apt/sources.list.d/ubuntu.sources
-            . /etc/os-release
-            printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main restricted universe multiverse\nArchitectures: armhf\n' \
-              "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/ports.sources
-          fi
-          sudo apt-get update
-          sudo apt-get install -y pkg-config gcc-${{ matrix.gnu }} \
+          dpkg --add-architecture $A
+          apt-get update
+          apt-get install -y --no-install-recommends gcc-${{ matrix.gnu }} libc6-dev:$A \
             libxkbcommon-dev:$A libxkbcommon-x11-dev:$A libwayland-dev:$A \
             libfontconfig-dev:$A libfreetype-dev:$A libudev-dev:$A libvulkan-dev:$A
           T=$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')
