@@ -10,6 +10,8 @@ ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-i2c", "
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+ureq = { version = "3.6.0", features = ["json"] }
 
 [profile.release]
 lto = "thin"
