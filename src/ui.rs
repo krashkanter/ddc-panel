@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -41,7 +41,8 @@ pub struct Panel {
     updating: bool,
     last_check: Option<Instant>,
     save_task: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
+    appearance: Option<Subscription>,
+    _quit: Subscription,
 }
 
 fn display_signature(cx: &App) -> Vec<String> {
@@ -55,7 +56,7 @@ fn display_signature(cx: &App) -> Vec<String> {
 }
 
 impl Panel {
-    pub fn new(window: &mut Window, show: Option<Receiver<()>>, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = ddc::spawn();
         let rx = Arc::new(Mutex::new(rx));
         cx.spawn(async move |this, cx| {
@@ -72,26 +73,6 @@ impl Panel {
             }
         })
         .detach();
-
-        if let Some(show) = show {
-            let show = Arc::new(Mutex::new(show));
-            cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    let show = show.clone();
-                    let got = cx
-                        .background_executor()
-                        .spawn(async move { show.lock().ok()?.recv().ok() })
-                        .await;
-                    if got.is_none() {
-                        break;
-                    }
-                    if this.update_in(cx, |_, window, _| window.activate_window()).is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
 
         cx.spawn(async move |this, cx| {
             let mut wall = SystemTime::now();
@@ -142,15 +123,21 @@ impl Panel {
             updating: false,
             last_check: None,
             save_task: None,
-            _subscriptions: vec![
-                cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
-                cx.on_app_quit(|this, _| {
-                    this.save_task = None;
-                    this.config.save();
-                    async {}
-                }),
-            ],
+            appearance: None,
+            _quit: cx.on_app_quit(|this, _| {
+                this.save_task = None;
+                this.config.save();
+                async {}
+            }),
         }
+    }
+
+    /// Hooks the panel to a newly opened window; the panel itself outlives any window.
+    pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag = None;
+        self.hovered_profile = None;
+        self.confirm_reset = false;
+        self.appearance = Some(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
     }
 
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
