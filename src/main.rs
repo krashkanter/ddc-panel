@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod autostart;
+mod cli;
 mod config;
 mod ddc;
 mod icon;
@@ -74,10 +75,17 @@ fn show(cx: &mut App) {
     .detach();
 }
 
-fn pump(show_requests: &Option<Receiver<()>>, cx: &mut App) {
-    let mut wants_show = show_requests
-        .as_ref()
-        .is_some_and(|rx| rx.try_iter().count() > 0);
+fn pump(requests: &Option<Receiver<instance::Request>>, cx: &mut App) {
+    let mut wants_show = false;
+    for request in requests.iter().flat_map(|rx| rx.try_iter()) {
+        match request {
+            instance::Request::Show => wants_show = true,
+            instance::Request::Set { key, values } => {
+                let panel = cx.global::<Shell>().panel.clone();
+                panel.update(cx, |panel, cx| panel.set_externally(&key, values, cx));
+            }
+        }
+    }
     let mut quit = false;
     if let Some(tray) = &cx.global::<Shell>().tray {
         for action in tray.poll() {
@@ -95,20 +103,28 @@ fn pump(show_requests: &Option<Receiver<()>>, cx: &mut App) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
     let background = args.iter().any(|a| a == autostart::BACKGROUND_ARG);
     let updated = args.iter().any(|a| a == update::UPDATED_ARG);
 
     let wait = if updated { Duration::from_secs(10) } else { Duration::ZERO };
-    let show_requests = match instance::claim(wait) {
+    let requests = match instance::claim(wait) {
         instance::Claim::Secondary => return,
         instance::Claim::Primary(rx) => rx,
     };
     update::cleanup();
 
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx: &mut App| {
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    // macOS sends this for a Dock click or `open` while the app already runs.
+    app.on_reopen(|cx| {
+        if cx.has_global::<Shell>() {
+            show(cx);
+        }
+    });
+    app.run(move |cx: &mut App| {
             let panel = cx.new(Panel::new);
             let tray = tray::Tray::new();
             let has_tray = tray.is_some();
@@ -124,7 +140,7 @@ fn main() {
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor().timer(PUMP).await;
-                    cx.update(|cx| pump(&show_requests, cx));
+                    cx.update(|cx| pump(&requests, cx));
                 }
             })
             .detach();

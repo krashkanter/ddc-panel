@@ -119,17 +119,28 @@ fn worker(rx: Receiver<Command>, tx: Sender<Event>) {
         if refresh {
             displays.clear();
             let mut monitors = Vec::new();
-            for (index, mut display) in Display::enumerate().into_iter().enumerate() {
-                if let Some(m) = probe(index, &mut display) {
-                    monitors.push(m);
-                    displays.push((index, display));
-                }
+            for (m, display) in scan() {
+                displays.push((m.index, display));
+                monitors.push(m);
             }
             if tx.send(Event::Monitors(monitors)).is_err() {
                 return;
             }
         }
     }
+}
+
+/// Finds every monitor that answers and reads its settings.
+pub fn scan() -> Vec<(Monitor, Display)> {
+    Display::enumerate()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, mut display)| probe(index, &mut display).map(|m| (m, display)))
+        .collect()
+}
+
+pub fn write(display: &mut Display, code: u8, value: u16) -> Result<(), String> {
+    display.handle.set_vcp_feature(code, value).map_err(|e| e.to_string())
 }
 
 fn push_write(writes: &mut Vec<(usize, u8, u16)>, monitor: usize, code: u8, value: u16) {

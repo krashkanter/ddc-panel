@@ -18,13 +18,15 @@ impl Tray {
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit]).ok()?;
-        let icon = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("ddc-panel")
-            .with_icon(icon()?)
-            .build()
-            .ok()?;
+            .with_tooltip("ddc-panel");
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(icon(crate::icon::template(SIZE))?);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(icon(crate::icon::rgba(SIZE))?);
+        let icon = builder.build().ok()?;
         Some(Tray { _icon: icon, open: open.id().clone(), quit: quit.id().clone() })
     }
 
@@ -46,8 +48,9 @@ impl Tray {
     }
 }
 
-const SIZE: u32 = 32;
+/// The macOS menu bar draws icons 18 points high; 36 pixels keeps them sharp on Retina.
+const SIZE: u32 = if cfg!(target_os = "macos") { 36 } else { 32 };
 
-fn icon() -> Option<Icon> {
-    Icon::from_rgba(crate::icon::rgba(SIZE), SIZE, SIZE).ok()
+fn icon(rgba: Vec<u8>) -> Option<Icon> {
+    Icon::from_rgba(rgba, SIZE, SIZE).ok()
 }

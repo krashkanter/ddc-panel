@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,6 +144,15 @@ impl Panel {
         if !self.loading {
             self.refresh(cx);
         }
+    }
+
+    /// Takes over values the command line just wrote, so a pending restore keeps them.
+    pub fn set_externally(&mut self, key: &str, values: BTreeMap<u8, u16>, cx: &mut Context<Self>) {
+        if let Some(saved) = self.config.saved.get_mut(key) {
+            saved.extend(values);
+            self.save_later(cx);
+        }
+        self.refresh(cx);
     }
 
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
